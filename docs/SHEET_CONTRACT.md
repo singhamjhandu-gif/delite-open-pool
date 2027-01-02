@@ -66,9 +66,14 @@ The script must, under `LockService`, write only if Q is empty and S is `OPEN`:
 Sync matches on mobile. It overwrites name and stations (including Admin edits), never PIN or active
 flag. New partners arrive **inactive** with no PIN; set both in Admin. Nobody is removed by sync.
 
-## Not written back in Loop 1
+## Not written back
 
-Job Done and the photo stay in the app. Col S remains `DISPATCHED`.
+Pickup, OTP, photos and payout stay in the app. Col S remains `DISPATCHED`.
+
+`JOB_OPEN` may carry an optional `job_type`; without it `2W`/`4W` map to `2W_SWAP`/`4W_SWAP`.
+
+**Released claims:** the app has no "release" write, so the sheet keeps the old name. The next claim is listed
+under Metrics → "Not written to the sheet" for ops to correct by hand. Jobs created in the app are never written.
 
 ## Manual fallback stays active
 

@@ -6,6 +6,7 @@ from fastapi import APIRouter, Header, HTTPException, Request
 from pydantic import BaseModel, Field, ValidationError
 from pymongo.errors import DuplicateKeyError
 
+from ..jobs import AFTER_CLAIM, SHEET_JOB_TYPES, snapshot_for
 from ..timeutil import utcnow
 
 router = APIRouter(prefix="/api/bridge", tags=["bridge"])
@@ -24,6 +25,7 @@ class OpenJob(BaseModel):
     customer_phone: str = Field(pattern=r"^\+?\d{10,13}$")
     maps_url: str = Field(pattern=r"^https://", max_length=500)
     col_q: str = ""
+    job_type: str | None = Field(default=None, max_length=32)
 
 
 class Override(BaseModel):
@@ -40,7 +42,8 @@ class Webhook(BaseModel):
 async def apply_override(db, job_ref: str, col_q: str) -> str:
     job = await db.jobs.find_one({"_id": job_ref})
     # An edit matching the name we wrote ourselves is not an override.
-    if not job or (job.get("sheet_name") == col_q and job["status"] in ("CLAIMED", "DONE")):
+    own_name = job and job.get("sheet_name") == col_q and job["status"] in (*AFTER_CLAIM, "DONE")
+    if not job or own_name or job.get("stale_sheet_name") == col_q:
         return "ignored"
     result = await db.jobs.update_one(
         {"_id": job_ref, "status": {"$in": ["OPEN", "CLAIMED"]}},
@@ -56,24 +59,33 @@ async def apply_open(request: Request, job: OpenJob) -> str:
     db = request.app.state.db
     if job.col_q.strip():
         return await apply_override(db, job.job_ref, job.col_q.strip())
-    fields = job.model_dump(exclude={"job_ref", "col_q"})
-    # OPEN can refresh an open job or reopen a fallback, never a claimed or done one.
-    result = await db.jobs.update_one(
-        {"_id": job.job_ref, "status": "OPEN"}, {"$set": fields}
-    )
+    fields = job.model_dump(exclude={"job_ref", "col_q", "job_type"})
+    job_type = job.job_type or SHEET_JOB_TYPES.get(job.vehicle_class.upper())
+    fields["job_type"], fields["source"] = job_type, "sheet"
+    existing = await db.jobs.find_one({"_id": job.job_ref})
+    old = (existing or {}).get("payout_snapshot")
+    boost = old["manual_boost_inr"] if old and existing["status"] == "OPEN" else 0
+    # The frozen snapshot only changes if ops correct what it was calculated from.
+    if old and existing["status"] == "OPEN" and (old["job_type"], old["distance_km"]) == (job_type, job.distance_km):
+        snapshot = old
+    else:
+        snapshot = await snapshot_for(db, job_type, job.distance_km, boost)
+    fields["payout_snapshot"] = snapshot
+    # OPEN can refresh an open job or reopen a fallback, never a claimed or later one.
+    result = await db.jobs.update_one({"_id": job.job_ref, "status": "OPEN"}, {"$set": fields})
     if result.matched_count:
         return "updated"
     reopened = {**fields, "status": "OPEN", "opened_at": utcnow()}
+    stale = ("tech_id", "claimed_at", "pickup_deadline", "ticket_id", "sheet_name", "stale_sheet_name", "sync_status")
     result = await db.jobs.update_one(
-        {"_id": job.job_ref, "status": "FALLBACK"},
-        {"$set": reopened, "$unset": {"claimed_by": "", "claimed_at": "", "ticket_id": "", "sheet_name": "", "sync_status": "", "payout": ""}},
+        {"_id": job.job_ref, "status": "FALLBACK"}, {"$set": reopened, "$unset": {key: "" for key in stale}}
     )
     if not result.matched_count:
         try:
             await db.jobs.insert_one({"_id": job.job_ref, **reopened})
         except DuplicateKeyError:
             return "ignored"
-    await request.app.state.notifier.job_opened(job.job_ref, job.station)
+    request.app.state.notifier.emit("job_opened", {"_id": job.job_ref, **reopened})
     return "opened"
 
 

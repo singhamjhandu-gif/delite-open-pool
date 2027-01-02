@@ -35,3 +35,21 @@ summary { padding: 14px 0; }
 .pair { display: flex; gap: 8px; align-items: end; margin-top: 8px; }
 .pair > * { flex: 1; min-width: 0; }
 .pair button { flex: 0 0 52px; margin: 0; }
+[hidden] { display: none !important; }
+select { width: 100%; min-height: 52px; padding: 8px 12px; border: 2px solid var(--line); border-radius: 10px; background: #fff; color: var(--ink); font: inherit; }
+.check { display: flex; align-items: center; gap: 10px; min-height: 48px; }
+.check input { flex: 0 0 28px; width: 28px; min-height: 28px; }
+.step { font-weight: 800; color: var(--brand); text-transform: uppercase; font-size: 16px; }
+.deadline { margin: 12px 0; padding: 10px; border-radius: 10px; background: var(--accent); font-size: 22px; font-weight: 800; text-align: center; }
+.boost { font-weight: 800; color: var(--bad); }
+.slot { margin-top: 12px; padding: 12px; border: 2px dashed var(--line); border-radius: 12px; }
+.slot.ready { border: 2px solid var(--ok); }
+.otp { font-size: 32px; letter-spacing: 12px; text-align: center; }
+.tabs { display: flex; flex-wrap: wrap; gap: 8px; }
+.tabs button { flex: 1; width: auto; }
+.tabs button.selected { background: var(--accent); color: var(--ink); border-color: var(--ink); }
+fieldset { margin: 12px 0 0; min-width: 0; border: 2px solid var(--line); border-radius: 12px; }
+fieldset.swap { border: 3px solid var(--bad); background: #fff3c4; }
+legend { font-weight: 800; }
+figure { margin: 10px 0 0; }
+figure img { max-width: 100%; border: 2px solid var(--line); border-radius: 8px; }

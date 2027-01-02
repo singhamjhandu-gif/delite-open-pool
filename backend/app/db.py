@@ -17,5 +17,6 @@ def connect(uri: str):
 async def ensure_indexes(db) -> None:
     await db.partners.create_index("mobile", unique=True)
     await db.jobs.create_index([("status", 1), ("station", 1)])
-    await db.jobs.create_index("claimed_by")
+    await db.jobs.create_index([("tech_id", 1), ("status", 1)])
+    await db.rate_cards.create_index("version", unique=True)
     await db.events.create_index([("type", 1), ("job_ref", 1)])

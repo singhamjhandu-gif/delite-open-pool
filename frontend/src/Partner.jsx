@@ -1,11 +1,22 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import ActiveJob, { JobLines, Payout } from './ActiveJob.jsx'
 import { api } from './api.js'
-import { STRINGS } from './i18n.js'
+import { STRINGS, fill } from './i18n.js'
 
 const POLL_MS = 5000
 
 const errorKey = (error) =>
-  ({ 0: 'network', 401: 'badLogin', 403: 'inactive', 404: 'taken', 409: 'taken', 429: 'locked' })[error.status] ?? 'error'
+  ({ 0: 'network', 401: 'badLogin', 403: 'inactive', 404: 'taken', 409: 'jobChanged', 429: 'locked' })[error.status] ?? 'error'
+
+/** A notice is kept as data so it follows the language toggle. */
+function noticeText(t, lang, notice) {
+  const detail = notice.error?.detail
+  if (detail?.[lang]) return detail[lang]
+  if (detail?.code === 'WRONG_OTP') return fill(t.wrongOtp, { left: detail.attempts_left })
+  if (detail?.code === 'PROOFS_MISSING') return t.proofsMissing
+  if (notice.error?.status === 429 && typeof detail === 'string' && detail.startsWith('OTP')) return t.otpLocked
+  return t[notice.key ?? errorKey(notice.error)]
+}
 
 export default function Partner() {
   const [lang, setLang] = useState(localStorage.getItem('lang') || 'en')
@@ -26,7 +37,7 @@ export default function Partner() {
 
   const langButton = <button className="chip" onClick={toggleLang}>{lang === 'en' ? 'తెలుగు' : 'English'}</button>
   return token
-    ? <Home t={t} token={token} saveToken={saveToken} langButton={langButton} />
+    ? <Home t={t} lang={lang} token={token} saveToken={saveToken} langButton={langButton} />
     : <Login t={t} saveToken={saveToken} langButton={langButton} />
 }
 
@@ -67,19 +78,28 @@ function Login({ t, saveToken, langButton }) {
   )
 }
 
-function Home({ t, token, saveToken, langButton }) {
-  const [tab, setTab] = useState('open')
+function Home({ t, lang, token, saveToken, langButton }) {
+  // Remembered so a low-memory reload after using the camera returns to the same tab.
+  const [tab, setTab] = useState(sessionStorage.getItem('tab') || 'open')
   const [online, setOnline] = useState(false)
   const [open, setOpen] = useState([])
+  const [gate, setGate] = useState({ blocked: null, peak: false, unreturned: [] })
   const [active, setActive] = useState([])
+  const [returns, setReturns] = useState([])
   const [busy, setBusy] = useState('')
-  const [notice, setNotice] = useState('')
+  const [notice, setNotice] = useState(null)
   const [offlineError, setOfflineError] = useState(false)
+  const statuses = useRef({})
+
+  const showTab = useCallback((name) => {
+    sessionStorage.setItem('tab', name)
+    setTab(name)
+  }, [])
 
   const fail = useCallback((e) => {
     // An expired session or a deactivated account returns to login.
     if (e.status === 401 || e.status === 403) saveToken(null)
-    else setNotice(errorKey(e))
+    else setNotice({ error: e })
   }, [saveToken])
 
   const refresh = useCallback(async () => {
@@ -90,8 +110,12 @@ function Home({ t, token, saveToken, langButton }) {
       ])
       setOnline(openResult.online)
       setOpen(openResult.jobs)
+      if (openResult.claim_gate) setGate(openResult.claim_gate)
       setActive(activeResult.jobs)
+      setReturns(activeResult.awaiting_return)
       setOfflineError(false)
+      if (activeResult.jobs.some((j) => j.status === 'PICKED_UP' && statuses.current[j.id] === 'CLAIMED')) setNotice({ key: 'pickedOk' })
+      statuses.current = Object.fromEntries(activeResult.jobs.map((j) => [j.id, j.status]))
     } catch (e) {
       if (e.status === 401 || e.status === 403) saveToken(null)
       else setOfflineError(true)
@@ -116,17 +140,22 @@ function Home({ t, token, saveToken, langButton }) {
 
   const claim = async (id) => {
     setBusy(id)
-    setNotice('')
+    setNotice(null)
     try {
-      const job = await api(`/partner/jobs/${id}/claim`, { token, method: 'POST' })
-      setActive((jobs) => [...jobs.filter((j) => j.id !== id), job])
-      setTab('active')
+      await api(`/partner/jobs/${id}/claim`, { token, method: 'POST' })
+      showTab('active')
     } catch (e) {
       fail(e)
     }
+    await refresh()
     setBusy('')
-    refresh()
   }
+
+  const tickets = gate.unreturned.map((job) => job.ticket_id).join(', ')
+  const banner = gate.blocked === 'RETURN_REQUIRED' ? fill(t.returnToUnlock, { ticket: tickets })
+    : gate.blocked === 'PEAK_LIMIT' ? t.peakLimit
+    : gate.blocked === 'ACTIVE_CAP' ? t.activeCap
+    : gate.peak && gate.unreturned.length ? t.peakOpen : ''
 
   return (
     <>
@@ -138,67 +167,43 @@ function Home({ t, token, saveToken, langButton }) {
         </button>
       </header>
       <nav>
-        <button className={tab === 'open' ? 'selected' : ''} onClick={() => setTab('open')}>{t.openJobs} ({open.length})</button>
-        <button className={tab === 'active' ? 'selected' : ''} onClick={() => setTab('active')}>{t.activeJob} ({active.length})</button>
+        <button className={tab === 'open' ? 'selected' : ''} onClick={() => showTab('open')}>{t.openJobs} ({open.length})</button>
+        <button className={tab === 'active' ? 'selected' : ''} onClick={() => showTab('active')}>{t.activeJob} ({active.length})</button>
       </nav>
       <main>
         {offlineError && <p className="error" role="alert">{t.network}</p>}
-        {notice && <p className="notice" role="status" onClick={() => setNotice('')}>{t[notice]}</p>}
-        {tab === 'open' && (open.length === 0
-          ? <p className="empty">{online ? t.noJobs : t.goOnline}</p>
-          : open.map((job) => (
+        {notice && <p className="notice" role="status" onClick={() => setNotice(null)}>{noticeText(t, lang, notice)}</p>}
+        {tab === 'open' && (
+          <>
+            {online && banner && <p className="notice" role="status">{banner}</p>}
+            {open.length === 0 ? <p className="empty">{online ? t.noJobs : t.goOnline}</p> : open.map((job) => (
+              <article className="card" key={job.id}>
+                <Payout t={t} job={job} />
+                <JobLines t={t} job={job} />
+                <button className="primary" disabled={busy !== '' || !!gate.blocked} onClick={() => claim(job.id)}>
+                  {busy === job.id ? t.claiming : t.claim}
+                </button>
+              </article>
+            ))}
+          </>
+        )}
+        {/* Hidden rather than removed, so a failed photo survives switching tabs. */}
+        <div hidden={tab !== 'active'}>
+          {active.length === 0 && returns.length === 0 && <p className="empty">{t.noActive}</p>}
+          {active.map((job) => (
+            <ActiveJob key={job.id} t={t} token={token} job={job} notify={setNotice} fail={fail} refresh={refresh} />
+          ))}
+          {returns.map((job) => (
             <article className="card" key={job.id}>
-              <div className="payout">₹{job.payout}</div>
-              <div className="line">{job.area} · {job.distance_km} {t.km}</div>
-              <div className="line">{job.battery_class}{job.battery_weight_kg != null && ` · ${job.battery_weight_kg} ${t.kg}`}</div>
-              <div className="line">{job.battery_model}</div>
-              <button className="primary" disabled={busy !== ''} onClick={() => claim(job.id)}>
-                {busy === job.id ? t.claiming : t.claim}
-              </button>
+              <div className="step">{t.awaitingReturn}</div>
+              <div className="line">{job.ticket_id}</div>
+              {job.needs_scrap && <div>• {t.needScrap}</div>}
+              {job.needs_kit && <div>• {t.needKit}</div>}
             </article>
-          )))}
-        {tab === 'active' && (active.length === 0
-          ? <p className="empty">{t.noActive}</p>
-          : active.map((job) => (
-            <ActiveJob key={job.id} t={t} token={token} job={job} fail={fail}
-              onDone={() => { setNotice('doneOk'); refresh() }} />
-          )))}
+          ))}
+        </div>
         <button className="link" onClick={() => saveToken(null)}>{t.logout}</button>
       </main>
     </>
-  )
-}
-
-function ActiveJob({ t, token, job, fail, onDone }) {
-  const [photo, setPhoto] = useState(null)
-  const [busy, setBusy] = useState(false)
-
-  const done = async () => {
-    setBusy(true)
-    const form = new FormData()
-    form.append('photo', photo)
-    try {
-      await api(`/partner/jobs/${job.id}/complete`, { token, method: 'POST', form })
-      onDone()
-    } catch (e) {
-      fail(e)
-    }
-    setBusy(false)
-  }
-
-  return (
-    <article className="card">
-      <div className="payout">₹{job.payout}</div>
-      <div className="line muted">{job.ticket_id} · {job.area} · {job.distance_km} {t.km}</div>
-      <div className="line">{job.battery_class} · {job.battery_model}</div>
-      <div className="line"><span className="muted">{t.customer}:</span> <strong>{job.customer_name}</strong></div>
-      <a className="button" href={`tel:${job.customer_phone}`}>📞 {t.call} {job.customer_phone}</a>
-      <a className="button" href={job.maps_url} target="_blank" rel="noreferrer">📍 {t.maps}</a>
-      <label className="button">
-        📷 {photo ? t.photoReady : t.addPhoto}
-        <input type="file" accept="image/*" capture="environment" hidden onChange={(e) => setPhoto(e.target.files[0] ?? null)} />
-      </label>
-      <button className="primary done" disabled={!photo || busy} onClick={done}>{busy ? t.sending : t.jobDone}</button>
-    </article>
   )
 }

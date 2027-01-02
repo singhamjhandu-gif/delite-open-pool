@@ -1,4 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
+import Jobs from './admin/Jobs.jsx'
+import Payouts from './admin/Payouts.jsx'
+import RateCard from './admin/RateCard.jsx'
 import { api } from './api.js'
 
 export default function Admin() {
@@ -44,7 +47,7 @@ function AdminLogin({ save }) {
 function Dashboard({ token, logout }) {
   const [metrics, setMetrics] = useState(null)
   const [partners, setPartners] = useState([])
-  const [rules, setRules] = useState(null)
+  const [tab, setTab] = useState('jobs')
   const [message, setMessage] = useState('')
 
   const call = useCallback(async (path, options) => {
@@ -52,7 +55,7 @@ function Dashboard({ token, logout }) {
       return await api(`/admin${path}`, { ...options, token })
     } catch (e) {
       if (e.status === 401 || e.status === 403) logout()
-      setMessage(e.message)
+      setMessage(e.status === 422 ? 'Check the form: a field is missing or invalid.' : e.message)
       return null
     }
   }, [token, logout])
@@ -65,8 +68,7 @@ function Dashboard({ token, logout }) {
 
   useEffect(() => {
     load()
-    call('/fees').then((result) => result && setRules(result.rules))
-  }, [load, call])
+  }, [load, tab])
 
   const sync = async () => {
     const r = await call('/fleet/sync', { method: 'POST' })
@@ -81,10 +83,18 @@ function Dashboard({ token, logout }) {
 
   return (
     <>
+      <div className="tabs">
+        {[['jobs', 'Jobs'], ['payouts', 'Payouts'], ['rates', 'Rate card'], ['partners', 'Partners'], ['metrics', 'Metrics']].map(([id, label]) => (
+          <button key={id} className={tab === id ? 'selected' : ''} onClick={() => setTab(id)}>{label}</button>
+        ))}
+      </div>
       {message && <p className="notice" role="status" onClick={() => setMessage('')}>{message}</p>}
-      {metrics && (
+      {tab === 'jobs' && <Jobs call={call} token={token} setMessage={setMessage} />}
+      {tab === 'payouts' && <Payouts call={call} />}
+      {tab === 'rates' && <RateCard call={call} setMessage={setMessage} />}
+      {tab === 'metrics' && metrics && (
         <section className="card">
-          <h2>Loop 1 metrics</h2>
+          <h2>Dispatch metrics</h2>
           <dl>
             <dt>Time-to-Claim (median)</dt><dd>{show(metrics.time_to_claim_median_s, ' s')}</dd>
             <dt>Manual Fallback Rate</dt><dd>{show(metrics.manual_fallback_rate_pct, '%')}</dd>
@@ -101,12 +111,14 @@ function Dashboard({ token, logout }) {
           <button onClick={load}>Refresh</button>
         </section>
       )}
-      <section className="card">
-        <h2>Partners</h2>
-        <button onClick={sync}>Sync Fleet Directory</button>
-        {partners.map((p) => <PartnerRow key={p.id + JSON.stringify(p.stations)} partner={p} call={call} reload={load} setMessage={setMessage} />)}
-      </section>
-      {rules && <Fees rules={rules} call={call} setRules={setRules} setMessage={setMessage} />}
+      {tab === 'partners' && (
+        <section className="card">
+          <h2>Partners</h2>
+          <button onClick={sync}>Sync Fleet Directory</button>
+          <NewRider call={call} reload={load} setMessage={setMessage} />
+          {partners.map((p) => <PartnerRow key={p.id + JSON.stringify(p.stations)} partner={p} call={call} reload={load} setMessage={setMessage} />)}
+        </section>
+      )}
     </>
   )
 }
@@ -114,6 +126,7 @@ function Dashboard({ token, logout }) {
 function PartnerRow({ partner, call, reload, setMessage }) {
   const [rows, setRows] = useState(Object.entries(partner.stations))
   const [pin, setPin] = useState('')
+  const [upi, setUpi] = useState(partner.upi_id)
   const patch = async (body, ok) => {
     if (await call(`/partners/${partner.id}`, { method: 'PATCH', body })) {
       setMessage(ok)
@@ -123,7 +136,7 @@ function PartnerRow({ partner, call, reload, setMessage }) {
   const edit = (index, column, value) => setRows(rows.map((row, i) => (i === index ? row.map((v, c) => (c === column ? value : v)) : row)))
   const save = () => {
     const stations = Object.fromEntries(rows.filter(([s, n]) => s.trim() || n.trim()))
-    patch({ stations, ...(pin && { pin }) }, `Saved ${partner.name}`)
+    patch({ stations, upi_id: upi.trim(), ...(pin && { pin }) }, `Saved ${partner.name}`)
     setPin('')
   }
   return (
@@ -144,6 +157,7 @@ function PartnerRow({ partner, call, reload, setMessage }) {
         </div>
       ))}
       <button onClick={() => setRows([...rows, ['', '']])}>Add station</button>
+      <label>UPI ID for settlement<input autoCapitalize="none" value={upi} onChange={(e) => setUpi(e.target.value)} /></label>
       <label>{partner.has_pin ? 'Reset PIN (optional)' : 'Set PIN (needed to log in)'}
         <input inputMode="numeric" maxLength="6" value={pin} onChange={(e) => setPin(e.target.value.replace(/\D/g, ''))} />
       </label>
@@ -152,31 +166,24 @@ function PartnerRow({ partner, call, reload, setMessage }) {
   )
 }
 
-function Fees({ rules, call, setRules, setMessage }) {
-  const update = (vehicle, rule) => setRules({ ...rules, [vehicle]: rule })
-  const save = async () => {
-    if (await call('/fees', { method: 'PUT', body: { rules } })) setMessage('Fee rules saved')
+function NewRider({ call, reload, setMessage }) {
+  const [form, setForm] = useState({ name: '', mobile: '' })
+  const add = async (event) => {
+    event.preventDefault()
+    if (await call('/partners', { method: 'POST', body: form })) {
+      setMessage(`${form.name} added as inactive. Set stations and PIN, then activate after the trial swap.`)
+      setForm({ name: '', mobile: '' })
+      reload()
+    }
   }
   return (
-    <section className="card">
-      <h2>Fee rules</h2>
-      {Object.entries(rules).map(([vehicle, rule]) => (
-        <div key={vehicle}>
-          <h3>{vehicle}</h3>
-          <label>Base fee ₹<input type="number" min="0" value={rule.base_fee} onChange={(e) => update(vehicle, { ...rule, base_fee: Number(e.target.value) })} /></label>
-          {rule.bands.map((band, i) => {
-            const set = (key, value) => update(vehicle, { ...rule, bands: rule.bands.map((b, j) => (i === j ? { ...b, [key]: Number(value) } : b)) })
-            return (
-              <div className="pair" key={i}>
-                <label>Up to km<input type="number" min="0" value={band.up_to_km} onChange={(e) => set('up_to_km', e.target.value)} /></label>
-                <label>Extra ₹<input type="number" min="0" value={band.extra} onChange={(e) => set('extra', e.target.value)} /></label>
-              </div>
-            )
-          })}
-        </div>
-      ))}
-      <p className="muted">Jobs beyond the last band pay the last band's extra.</p>
-      <button className="primary" onClick={save}>Save fee rules</button>
-    </section>
+    <details>
+      <summary>Add a new rider</summary>
+      <form onSubmit={add}>
+        <label>Name<input value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} /></label>
+        <label>Mobile<input inputMode="numeric" maxLength="10" value={form.mobile} onChange={(e) => setForm({ ...form, mobile: e.target.value.replace(/\D/g, '') })} /></label>
+        <button className="primary" disabled={!form.name || form.mobile.length !== 10}>Add rider</button>
+      </form>
+    </details>
   )
 }

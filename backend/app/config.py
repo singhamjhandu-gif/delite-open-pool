@@ -27,6 +27,11 @@ class Settings:
     admin_password: str = ""
     ticket_start: int = 1
     upload_dir: Path = BACKEND_DIR / "uploads"
+    # Synthetic defaults; set the real store in the environment.
+    store_name: str = "Demo Store"
+    store_address: str = "Demo Street, Vijayawada"
+    store_maps_url: str = "https://www.google.com/maps?q=0,0"
+    alert_webhook_url: str = ""
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -47,4 +52,8 @@ class Settings:
             admin_username=env("ADMIN_USERNAME"),
             admin_password=env("ADMIN_PASSWORD"),
             ticket_start=int(env("TICKET_START") or 1),
+            store_name=env("STORE_NAME") or cls.store_name,
+            store_address=env("STORE_ADDRESS") or cls.store_address,
+            store_maps_url=env("STORE_MAPS_URL") or cls.store_maps_url,
+            alert_webhook_url=env("ALERT_WEBHOOK_URL"),
         )

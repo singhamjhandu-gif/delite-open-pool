@@ -55,6 +55,29 @@ def job(ref="JOB-1", station="HUB-BZA", **extra):
     }
 
 
+PNG = b"\x89PNG\r\n\x1a\n" + b"0" * 32
+
+
+def to_pickup(api, ref, auth, admin, **body):
+    """Claim a job and have the hub confirm the store pickup."""
+    assert api.request("POST", f"/api/partner/jobs/{ref}/claim", headers=auth).status_code == 200
+    response = api.request("POST", f"/api/admin/jobs/{ref}/confirm-pickup", headers=admin, json=body)
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def upload(api, ref, slot, auth, data=PNG, **fields):
+    return api.request("POST", f"/api/partner/jobs/{ref}/proofs/{slot}", headers=auth, files={"photo": ("a.png", data)}, data=fields)
+
+
+def to_submitted(api, ref, auth, admin, **body):
+    otp = to_pickup(api, ref, auth, admin, **body)["start_job_otp"]
+    assert api.request("POST", f"/api/partner/jobs/{ref}/verify-otp", headers=auth, json={"otp": otp}).status_code == 200
+    for slot in ("new_battery_sn", "old_battery_sn", "vehicle_plate", "payment_proof"):
+        assert upload(api, ref, slot, auth).status_code == 200
+    assert api.request("POST", f"/api/partner/jobs/{ref}/submit", headers=auth, json={}).status_code == 200
+
+
 def make_harness(tmp_path, mongo_uri="mongomock://", **extra):
     settings = Settings(
         mongo_uri=mongo_uri, bridge_secret=SECRET, upload_dir=tmp_path / "uploads",
@@ -67,6 +90,8 @@ def make_harness(tmp_path, mongo_uri="mongomock://", **extra):
 def api(tmp_path):
     harness = make_harness(tmp_path)
     harness.run(bootstrap(harness.app))
+    # Keeps payout assertions independent of the time of day the suite runs.
+    harness.run(harness.db.rate_cards.update_one({}, {"$set": {"surges.night_active": False}}))
     yield harness
     harness.run(harness.client.aclose())
     harness.loop.close()

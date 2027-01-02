@@ -25,7 +25,7 @@ Phone: open the **Ports** tab, port **5173**, copy the forwarded address
 same GitHub account. Keep the port **Private**. Only 5173 is needed; it forwards `/api` to the backend.
 
 * Partner: `/` — mobile `0000000001` or `0000000002`, PIN = your `DEMO_PIN`
-* Admin: `/admin`
+* Admin: `/admin` — jobs (create, boost, pickup, OTP, return check), payouts, rate card, partners
 * Health: `/health`
 
 In-memory mode loses all data when the backend restarts.
@@ -69,7 +69,12 @@ advances the ticket counter by one.
 | `ADMIN_USERNAME`, `ADMIN_PASSWORD` | yes | Password 10+ characters |
 | `SHEET_BRIDGE_WEBAPP_URL` | for sheet sync | Sandbox deployment only |
 | `TICKET_START` | yes with a sheet | Above existing `DEL-` numbers |
-| `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | no | Unused in Loop 1 |
+| `STORE_NAME`, `STORE_ADDRESS`, `STORE_MAPS_URL` | yes | Demo values are shown if unset |
+| `ALERT_WEBHOOK_URL` | no | Receives job opened/boosted events |
+| `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | no | Unused |
+
+* Upgrading from Loop 1: deploy when no job is claimed. A Loop 1 claim gets a 12-minute pickup deadline
+  from startup and is released if the store does not confirm it.
 
 * Run `npm run build`, serve `frontend/dist` over HTTPS and route `/api` and `/health` to the API.
   `/admin` must fall back to `index.html`.

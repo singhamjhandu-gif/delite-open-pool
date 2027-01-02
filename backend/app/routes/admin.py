@@ -5,9 +5,11 @@ import uuid
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field, field_validator
+from pymongo.errors import DuplicateKeyError
 
-from .. import fees
+from ..jobs import AFTER_CLAIM, audit
 from ..security import check_login, current_admin, hash_secret, make_token
+from ..timeutil import utcnow
 
 log = logging.getLogger("delite.admin")
 router = APIRouter(prefix="/api/admin", tags=["admin"])
@@ -19,24 +21,11 @@ class Login(BaseModel):
     password: str = Field(max_length=128)
 
 
-class Band(BaseModel):
-    up_to_km: float = Field(gt=0, le=500)
-    extra: float = Field(ge=0, le=100000)
-
-
-class Rule(BaseModel):
-    base_fee: float = Field(ge=0, le=100000)
-    bands: list[Band] = Field(min_length=1, max_length=12)
-
-
-class FeeRules(BaseModel):
-    rules: dict[str, Rule] = Field(min_length=1)
-
-
 class PartnerPatch(BaseModel):
     active: bool | None = None
     stations: dict[str, str] | None = None
     pin: str | None = Field(default=None, pattern=r"^\d{4,6}$")
+    upi_id: str | None = Field(default=None, max_length=80)
 
     @field_validator("stations")
     @classmethod
@@ -49,10 +38,15 @@ class PartnerPatch(BaseModel):
         return cleaned
 
 
+class NewPartner(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+    mobile: str = Field(pattern=r"^\d{10}$")
+
+
 def partner_view(p: dict) -> dict:
     return {
         "id": p["_id"], "name": p["name"], "mobile_last4": p["mobile"][-4:], "active": p.get("active", False),
-        "online": p.get("online", False), "stations": p.get("stations", {}), "has_pin": bool(p.get("pin_hash")),
+        "online": p.get("online", False), "stations": p.get("stations", {}), "has_pin": bool(p.get("pin_hash")), "upi_id": p.get("upi_id", ""),
     }
 
 
@@ -64,26 +58,27 @@ async def login(body: Login, request: Request):
     return {"token": make_token(request.app.state.settings.jwt_secret, body.username, "admin")}
 
 
-@router.get("/fees", dependencies=protected)
-async def read_fees(request: Request):
-    return {"rules": await fees.get_rules(request.app.state.db)}
-
-
-@router.put("/fees", dependencies=protected)
-async def write_fees(body: FeeRules, request: Request):
-    rules = body.model_dump()["rules"]
-    await request.app.state.db.settings.update_one({"_id": "fee_rules"}, {"$set": {"rules": rules}}, upsert=True)
-    return {"rules": rules}
-
-
 @router.get("/partners", dependencies=protected)
 async def list_partners(request: Request):
     partners = await request.app.state.db.partners.find({}).sort("name", 1).to_list(None)
     return {"partners": [partner_view(p) for p in partners]}
 
 
-@router.patch("/partners/{partner_id}", dependencies=protected)
-async def patch_partner(partner_id: str, body: PartnerPatch, request: Request):
+@router.post("/partners", status_code=201)
+async def create_partner(body: NewPartner, request: Request, admin: str = Depends(current_admin)):
+    """New riders start inactive until approved after their trial swap."""
+    db = request.app.state.db
+    partner = {"_id": uuid.uuid4().hex, "name": body.name, "mobile": body.mobile, "stations": {}, "active": False, "online": False}
+    try:
+        await db.partners.insert_one(partner)
+    except DuplicateKeyError:
+        raise HTTPException(409, "This mobile number is already registered")
+    await audit(db, "create_partner", None, admin, partner_id=partner["_id"])
+    return partner_view(partner)
+
+
+@router.patch("/partners/{partner_id}")
+async def patch_partner(partner_id: str, body: PartnerPatch, request: Request, admin: str = Depends(current_admin)):
     db = request.app.state.db
     changes = body.model_dump(exclude_none=True)
     if "pin" in changes:
@@ -91,15 +86,18 @@ async def patch_partner(partner_id: str, body: PartnerPatch, request: Request):
     if changes.get("active") is False:
         changes["online"] = False
     if changes:
+        changes |= {"updated_by": admin, "updated_at": utcnow()}
         await db.partners.update_one({"_id": partner_id}, {"$set": changes})
+        fields = sorted(k for k in changes if k not in ("pin_hash", "updated_by", "updated_at"))
+        await audit(db, "update_partner", None, admin, partner_id=partner_id, fields=fields, active=changes.get("active"))
     partner = await db.partners.find_one({"_id": partner_id})
     if not partner:
         raise HTTPException(404, "Partner not found")
     return partner_view(partner)
 
 
-@router.post("/fleet/sync", dependencies=protected)
-async def sync_fleet(request: Request):
+@router.post("/fleet/sync")
+async def sync_fleet(request: Request, admin: str = Depends(current_admin)):
     db, bridge = request.app.state.db, request.app.state.bridge
     try:
         rows = await bridge.fetch_fleet()
@@ -108,6 +106,7 @@ async def sync_fleet(request: Request):
         raise HTTPException(502, "Sheet bridge did not return a fleet list")
     if rows is None:
         return {"mode": "mock", "added": 0, "updated": 0, "skipped": 0, "total": await db.partners.count_documents({})}
+    await audit(db, "fleet_sync", None, admin)
     added = updated = skipped = 0
     for row in rows:
         mobile = "".join(c for c in str(row.get("mobile", "")) if c.isdigit())[-10:]
@@ -145,8 +144,8 @@ async def metrics(request: Request):
     for event in claims:
         per_partner[event["partner_id"]] = per_partner.get(event["partner_id"], 0) + 1
     # Mock write-backs never reached a sheet, so they do not count either way.
-    synced = [e for e in claims if e["sync"] != "mock"]
-    unsynced = [j for j in jobs if j.get("sync_status") in ("failed", "pending") and j["status"] in ("CLAIMED", "DONE")]
+    synced = [e for e in claims if e["sync"] not in ("mock", "none")]
+    unsynced = [j for j in jobs if j.get("sync_status") in ("failed", "pending") and j["status"] in (*AFTER_CLAIM, "DONE")]
     return {
         "time_to_claim_median_s": round(statistics.median(waits)) if waits else None,
         "manual_fallback_rate_pct": _rate(len(fallback_refs), len(jobs)),
